@@ -54,9 +54,14 @@ class PlayerController(context: Context) {
     }
 
     fun playQueue(tracks: List<AudioTrack>, startIndex: Int, shuffle: Boolean) {
-        val items = tracks.map { MediaItem.fromUri(it.uri) }
+        val items = tracks.map { track ->
+            MediaItem.Builder()
+                .setUri(track.uri)
+                .setMediaId(track.id.toString())
+                .build()
+        }
         player.shuffleModeEnabled = shuffle
-        player.setMediaItems(items, startIndex, 0L)
+        player.setMediaItems(items, startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), 0L)
         player.prepare()
         player.play()
     }
@@ -65,18 +70,47 @@ class PlayerController(context: Context) {
         if (player.isPlaying) player.pause() else player.play()
     }
 
+    fun seekTo(positionMs: Long) {
+        player.seekTo(positionMs.coerceAtLeast(0L))
+    }
+
+    fun currentPositionMs(): Long = player.currentPosition.coerceAtLeast(0L)
+
+    fun durationMs(): Long {
+        val d = player.duration
+        return if (d > 0L) d else 0L
+    }
+
     fun toggleShuffle(): Boolean {
         val next = !player.shuffleModeEnabled
         player.shuffleModeEnabled = next
         return next
     }
 
+    fun cycleRepeatMode(): Int {
+        val next = when (player.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        player.repeatMode = next
+        return next
+    }
+
     fun next() {
-        if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+        if (player.hasNextMediaItem()) {
+            player.seekToNextMediaItem()
+        } else if (player.mediaItemCount > 0) {
+            player.seekTo(0, 0L)
+        }
     }
 
     fun previous() {
-        if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
+        if (player.currentPosition > 3500L) {
+            player.seekTo(0L)
+        } else if (player.hasPreviousMediaItem()) {
+            player.seekToPreviousMediaItem()
+        }
     }
 
     fun release() {
