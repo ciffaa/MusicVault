@@ -24,7 +24,7 @@ jobs:
       - name: Ensure gradlew exists
         run: |
           if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.7 --distribution-type bin
+            gradle wrapper --gradle-version 8.11.1 --distribution-type bin
           fi
           chmod +x ./gradlew
 
