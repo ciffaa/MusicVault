@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -25,16 +26,20 @@ import com.local.musicvault.player.PlayerController
 import com.local.musicvault.ui.MusicVaultTheme
 import com.local.musicvault.ui.PlayerScreen
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var controller: PlayerController
     private val scanExecutor = Executors.newSingleThreadExecutor()
+    private val scanRunning = AtomicBoolean(false)
+    private val pendingRescan = AtomicBoolean(false)
 
     private var tracksState by mutableStateOf<List<AudioTrack>>(emptyList())
     private var duplicatesState by mutableStateOf<List<DuplicateGroup>>(emptyList())
     private var pickedFoldersState by mutableStateOf<List<Pair<String, String>>>(emptyList())
     private var isScanningState by mutableStateOf(false)
+    private var isCheckingDuplicatesState by mutableStateOf(false)
     private var themeState by mutableStateOf(AppThemeMode.DARK)
 
     private val prefs by lazy { getSharedPreferences("musicvault_prefs", MODE_PRIVATE) }
@@ -60,6 +65,11 @@ class MainActivity : ComponentActivity() {
             updated.add(uri.toString())
             saveUriStrings(KEY_FOLDERS, updated)
             refreshPickedFoldersUi()
+            Toast.makeText(
+                this,
+                "Папка добавлена: ${AudioScanner.extractFolderLabel(uri)}",
+                Toast.LENGTH_SHORT
+            ).show()
             rescan()
         }
     }
@@ -84,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
         val savedTheme = prefs.getString(KEY_THEME, AppThemeMode.DARK.name)
         themeState = AppThemeMode.entries.firstOrNull { it.name == savedTheme } ?: AppThemeMode.DARK
+        syncPersistedFolders()
         refreshPickedFoldersUi()
 
         setContent {
@@ -93,6 +104,7 @@ class MainActivity : ComponentActivity() {
                     duplicates = duplicatesState,
                     pickedFolders = pickedFoldersState,
                     isScanning = isScanningState,
+                    isCheckingDuplicates = isCheckingDuplicatesState,
                     controller = controller,
                     themeMode = themeState,
                     onThemeChange = { mode ->
@@ -115,6 +127,18 @@ class MainActivity : ComponentActivity() {
         }
 
         requestPermissionAndScan()
+    }
+
+    private fun syncPersistedFolders() {
+        val persisted = contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission }
+            .map { it.uri.toString() }
+            .toSet()
+        val saved = loadSavedUriStrings(KEY_FOLDERS)
+        val valid = saved.filter { it in persisted }.toSet()
+        if (valid.size != saved.size) {
+            saveUriStrings(KEY_FOLDERS, valid)
+        }
     }
 
     private fun persistUriPermission(uri: Uri) {
@@ -161,19 +185,36 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun rescan() {
-        if (isScanningState) return
+        if (!scanRunning.compareAndSet(false, true)) {
+            pendingRescan.set(true)
+            return
+        }
         isScanningState = true
 
         val folderUris = loadSavedUriStrings(KEY_FOLDERS).map { Uri.parse(it) }.toSet()
         val fileUris = loadSavedUriStrings(KEY_FILES).map { Uri.parse(it) }.toSet()
 
         scanExecutor.execute {
-            val scanned = AudioScanner.scanAll(this, folderUris, fileUris)
-            val dups = AudioScanner.findDuplicates(scanned)
-            runOnUiThread {
-                tracksState = scanned
-                duplicatesState = dups
-                isScanningState = false
+            try {
+                // Этап 1: быстрый список треков (сразу отдаём в UI)
+                val scanned = AudioScanner.scanAllFast(this, folderUris, fileUris)
+                runOnUiThread {
+                    tracksState = scanned
+                    isScanningState = false
+                    isCheckingDuplicatesState = true
+                }
+
+                // Этап 2: поиск дублей в фоне, не тормозя интерфейс и воспроизведение
+                val dups = AudioScanner.findDuplicatesFast(this, scanned)
+                runOnUiThread {
+                    duplicatesState = dups
+                    isCheckingDuplicatesState = false
+                }
+            } finally {
+                scanRunning.set(false)
+                if (pendingRescan.getAndSet(false)) {
+                    runOnUiThread { rescan() }
+                }
             }
         }
     }
@@ -197,7 +238,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Удаление файлов из подключённых папок (SAF)
         if (safUris.isNotEmpty()) {
             val savedFiles = loadSavedUriStrings(KEY_FILES).toMutableSet()
             safUris.forEach { uri ->
@@ -207,7 +247,6 @@ class MainActivity : ComponentActivity() {
             saveUriStrings(KEY_FILES, savedFiles)
         }
 
-        // Удаление файлов из системной медиабазы
         if (mediaStoreUris.isNotEmpty()) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val pending = MediaStore.createDeleteRequest(contentResolver, mediaStoreUris)
