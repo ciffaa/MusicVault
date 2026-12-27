@@ -28,6 +28,12 @@ data class DuplicateGroup(
 
 enum class LibraryTab(val title: String) {
     LIBRARY("Структура"),
-    ALL_SHUFFLE("Вразброс"),
     DUPLICATES("Дубли")
+}
+
+enum class AppThemeMode(val title: String) {
+    DARK("Тёмная"),
+    LIGHT("Светлая"),
+    GREEN("Зелёная"),
+    NOTHING_OS("Nothing OS")
 }
