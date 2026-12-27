@@ -7,6 +7,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import com.local.musicvault.model.AppThemeMode
 
 private val DarkScheme = darkColorScheme(
@@ -30,12 +32,44 @@ private val GreenScheme = darkColorScheme(
 
 private val NothingScheme = darkColorScheme(
     primary = Color(0xFFD71921),
-    secondary = Color(0xFFF2F2F2),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFF2A090B),
+    onPrimaryContainer = Color(0xFFFFFFFF),
+    secondary = Color(0xFFFFFFFF),
+    onSecondary = Color(0xFF000000),
+    secondaryContainer = Color(0xFF1F1F1F),
+    onSecondaryContainer = Color(0xFFFFFFFF),
     background = Color(0xFF000000),
-    surface = Color(0xFF111111),
-    onBackground = Color(0xFFF2F2F2),
-    onSurface = Color(0xFFF2F2F2)
+    onBackground = Color(0xFFF5F5F5),
+    surface = Color(0xFF0C0C0C),
+    onSurface = Color(0xFFF5F5F5),
+    surfaceVariant = Color(0xFF161616),
+    onSurfaceVariant = Color(0xFFA0A0A0),
+    outline = Color(0xFF2E2E2E),
+    error = Color(0xFFD71921)
 )
+
+private fun nothingTypography(): Typography {
+    val base = Typography()
+    val mono = FontFamily.Monospace
+    return Typography(
+        displayLarge = base.displayLarge.copy(fontFamily = mono, letterSpacing = 1.5.sp),
+        displayMedium = base.displayMedium.copy(fontFamily = mono, letterSpacing = 1.2.sp),
+        displaySmall = base.displaySmall.copy(fontFamily = mono, letterSpacing = 1.sp),
+        headlineLarge = base.headlineLarge.copy(fontFamily = mono, letterSpacing = 1.2.sp),
+        headlineMedium = base.headlineMedium.copy(fontFamily = mono, letterSpacing = 1.sp),
+        headlineSmall = base.headlineSmall.copy(fontFamily = mono, letterSpacing = 0.8.sp),
+        titleLarge = base.titleLarge.copy(fontFamily = mono, letterSpacing = 1.4.sp, fontWeight = FontWeight.Bold),
+        titleMedium = base.titleMedium.copy(fontFamily = mono, letterSpacing = 1.sp),
+        titleSmall = base.titleSmall.copy(fontFamily = mono, letterSpacing = 0.8.sp),
+        bodyLarge = base.bodyLarge.copy(fontFamily = mono, letterSpacing = 0.4.sp),
+        bodyMedium = base.bodyMedium.copy(fontFamily = mono, letterSpacing = 0.3.sp),
+        bodySmall = base.bodySmall.copy(fontFamily = mono, letterSpacing = 0.4.sp),
+        labelLarge = base.labelLarge.copy(fontFamily = mono, letterSpacing = 1.sp),
+        labelMedium = base.labelMedium.copy(fontFamily = mono, letterSpacing = 0.8.sp),
+        labelSmall = base.labelSmall.copy(fontFamily = mono, letterSpacing = 0.8.sp)
+    )
+}
 
 @Composable
 fun MusicVaultTheme(
@@ -50,16 +84,7 @@ fun MusicVaultTheme(
     }
 
     val typography = if (mode == AppThemeMode.NOTHING_OS) {
-        Typography().let { base ->
-            Typography(
-                displayLarge = base.displayLarge.copy(fontFamily = FontFamily.Monospace),
-                headlineMedium = base.headlineMedium.copy(fontFamily = FontFamily.Monospace),
-                titleLarge = base.titleLarge.copy(fontFamily = FontFamily.Monospace),
-                bodyLarge = base.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-                bodyMedium = base.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                labelLarge = base.labelLarge.copy(fontFamily = FontFamily.Monospace)
-            )
-        }
+        nothingTypography()
     } else {
         Typography()
     }
