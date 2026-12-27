@@ -3,6 +3,7 @@ package com.local.musicvault.ui
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -11,6 +12,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +52,7 @@ import com.local.musicvault.player.PlayerController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,6 +96,18 @@ fun PlayerScreen(
     val markedForDelete = remember { mutableStateMapOf<Long, Boolean>() }
 
     val latestTracks by rememberUpdatedState(tracks)
+
+    // Автоматически отмечаем все лишние копии (кроме лучшей первой в каждой группе)
+    LaunchedEffect(duplicates) {
+        markedForDelete.clear()
+        duplicates.forEach { group ->
+            group.tracks.forEachIndexed { idx, track ->
+                if (idx > 0) {
+                    markedForDelete[track.id] = true
+                }
+            }
+        }
+    }
 
     LaunchedEffect(showShuffleBadge) {
         if (showShuffleBadge) {
@@ -236,6 +254,13 @@ fun PlayerScreen(
                     }
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                         LibraryTab.entries.forEach { item ->
+                            val labelText = when (item) {
+                                LibraryTab.LIBRARY -> if (isNothing) item.title.uppercase() else item.title
+                                LibraryTab.DUPLICATES -> {
+                                    val base = if (isNothing) item.title.uppercase() else item.title
+                                    if (duplicates.isNotEmpty()) "$base (${duplicates.size})" else base
+                                }
+                            }
                             NavigationBarItem(
                                 selected = tab == item,
                                 onClick = {
@@ -244,9 +269,7 @@ fun PlayerScreen(
                                     selectedAlbum = null
                                     selectedFolder = null
                                 },
-                                label = {
-                                    Text(if (isNothing) item.title.uppercase() else item.title)
-                                },
+                                label = { Text(labelText) },
                                 icon = {
                                     Icon(
                                         when (item) {
@@ -318,6 +341,11 @@ fun PlayerScreen(
                         isChecking = isCheckingDuplicates,
                         isNothing = isNothing,
                         markedForDelete = markedForDelete,
+                        onPreviewTrack = { track ->
+                            currentTrack = track
+                            controller.playQueue(listOf(track), 0, false)
+                        },
+                        onRescan = onRescan,
                         onDeleteMarked = {
                             val ids = markedForDelete.filterValues { it }.keys
                             if (ids.isNotEmpty()) {
@@ -353,7 +381,7 @@ fun PlayerScreen(
             }
         }
 
-        // Полноэкранный плеер
+        // Полноэкранный плеер со свайпом вниз (свернуть) и свайпами влево/вправо (переключить трек)
         AnimatedVisibility(
             visible = showFullPlayer && currentTrack != null,
             enter = slideInVertically(initialOffsetY = { it }),
@@ -449,6 +477,20 @@ private fun FullPlayerOverlay(
     onOpenEqualizer: () -> Unit
 ) {
     val context = LocalContext.current
+    val currentOnCollapse by rememberUpdatedState(onCollapse)
+    val currentOnPrev by rememberUpdatedState(onPrev)
+    val currentOnNext by rememberUpdatedState(onNext)
+
+    var rawDismissY by remember { mutableFloatStateOf(0f) }
+    var rawCoverOffsetX by remember { mutableFloatStateOf(0f) }
+    val dismissY by animateFloatAsState(targetValue = rawDismissY, label = "dismissY")
+    val coverOffsetX by animateFloatAsState(targetValue = rawCoverOffsetX, label = "coverOffsetX")
+
+    LaunchedEffect(Unit) {
+        rawDismissY = 0f
+        rawCoverOffsetX = 0f
+    }
+
     var coverBitmap by remember(track.id) {
         mutableStateOf(CoverArtLoader.getCached(track, 600))
     }
@@ -462,12 +504,12 @@ private fun FullPlayerOverlay(
     var durationMs by remember(track.id) {
         mutableLongStateOf(maxOf(track.durationMs, controller.durationMs()))
     }
-    var isDragging by remember { mutableStateOf(false) }
+    var isDraggingSlider by remember { mutableStateOf(false) }
     var dragPosMs by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(track.id, isPlaying) {
         while (true) {
-            if (!isDragging) {
+            if (!isDraggingSlider) {
                 positionMs = controller.currentPositionMs()
                 val pDur = controller.durationMs()
                 if (pDur > 0L) durationMs = pDur
@@ -477,7 +519,31 @@ private fun FullPlayerOverlay(
     }
 
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { translationY = dismissY }
+            .pointerInput(Unit) {
+                var totalY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { totalY = 0f },
+                    onDragEnd = {
+                        if (totalY > 140f) {
+                            currentOnCollapse()
+                        }
+                        rawDismissY = 0f
+                    },
+                    onDragCancel = {
+                        rawDismissY = 0f
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        totalY = (totalY + dragAmount).coerceAtLeast(0f)
+                        if (totalY > 0f) {
+                            change.consume()
+                            rawDismissY = totalY
+                        }
+                    }
+                )
+            },
         color = MaterialTheme.colorScheme.background
     ) {
         Column(
@@ -495,7 +561,11 @@ private fun FullPlayerOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IconButton(onClick = onCollapse) {
-                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Свернуть", modifier = Modifier.size(32.dp))
+                    Icon(
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Свернуть",
+                        modifier = Modifier.size(32.dp)
+                    )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isNothing && isPlaying) {
@@ -519,11 +589,65 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.height(16.dp))
 
-            // Крупная обложка
+            // Крупная обложка: свайп влево/вправо переключает трек, свайп вниз сворачивает плеер
             Surface(
                 modifier = Modifier
                     .fillMaxWidth(0.86f)
-                    .aspectRatio(1f),
+                    .aspectRatio(1f)
+                    .graphicsLayer { translationX = coverOffsetX }
+                    .pointerInput(Unit) {
+                        var totalX = 0f
+                        var totalY = 0f
+                        var lockedAxis = 0 // 0: не определена, 1: горизонталь, 2: вертикаль
+                        detectDragGestures(
+                            onDragStart = {
+                                totalX = 0f
+                                totalY = 0f
+                                lockedAxis = 0
+                            },
+                            onDragEnd = {
+                                when (lockedAxis) {
+                                    1 -> {
+                                        if (totalX < -100f) {
+                                            currentOnNext()
+                                        } else if (totalX > 100f) {
+                                            currentOnPrev()
+                                        }
+                                    }
+                                    2 -> {
+                                        if (totalY > 140f) {
+                                            currentOnCollapse()
+                                        }
+                                    }
+                                }
+                                rawCoverOffsetX = 0f
+                                rawDismissY = 0f
+                            },
+                            onDragCancel = {
+                                rawCoverOffsetX = 0f
+                                rawDismissY = 0f
+                            },
+                            onDrag = { change, dragAmount ->
+                                totalX += dragAmount.x
+                                totalY += dragAmount.y
+                                if (lockedAxis == 0 && (abs(totalX) > 18f || abs(totalY) > 18f)) {
+                                    lockedAxis = if (abs(totalX) >= abs(totalY)) 1 else 2
+                                }
+                                when (lockedAxis) {
+                                    1 -> {
+                                        change.consume()
+                                        rawCoverOffsetX = (totalX * 0.65f).coerceIn(-220f, 220f)
+                                    }
+                                    2 -> {
+                                        if (totalY > 0f) {
+                                            change.consume()
+                                            rawDismissY = totalY
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    },
                 shape = RoundedCornerShape(if (isNothing) 16.dp else 24.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 border = if (isNothing) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null,
@@ -583,18 +707,18 @@ private fun FullPlayerOverlay(
 
             // Полоса перемотки
             val maxDuration = durationMs.coerceAtLeast(1L).toFloat()
-            val sliderValue = (if (isDragging) dragPosMs else positionMs.toFloat()).coerceIn(0f, maxDuration)
+            val sliderValue = (if (isDraggingSlider) dragPosMs else positionMs.toFloat()).coerceIn(0f, maxDuration)
 
             Slider(
                 value = sliderValue,
                 onValueChange = {
-                    isDragging = true
+                    isDraggingSlider = true
                     dragPosMs = it
                 },
                 onValueChangeFinished = {
                     controller.seekTo(dragPosMs.toLong())
                     positionMs = dragPosMs.toLong()
-                    isDragging = false
+                    isDraggingSlider = false
                 },
                 valueRange = 0f..maxDuration,
                 modifier = Modifier.fillMaxWidth()
@@ -723,7 +847,6 @@ private fun StructureView(
     val groupedByFolder = remember(tracks) { tracks.groupBy { it.relativePath }.toSortedMap() }
 
     Column(Modifier.fillMaxSize()) {
-        // Поиск + переключение режима группировки
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onSearchChange,
@@ -827,7 +950,13 @@ private fun StructureView(
                             val list = groupedByAlbum[album].orEmpty()
                             NothingAwareRowContainer(isNothing) {
                                 ListItem(
-                                    headlineContent = { Text(if (isNothing) album.uppercase() else album, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    headlineContent = {
+                                        Text(
+                                            if (isNothing) album.uppercase() else album,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
                                     supportingContent = { Text("${list.firstOrNull()?.artist ?: ""} • ${list.size} трек.") },
                                     leadingContent = {
                                         list.firstOrNull()?.let { TrackCoverThumb(it, isNothing) }
@@ -852,7 +981,13 @@ private fun StructureView(
                                 val count = groupedByArtist[artist]?.size ?: 0
                                 NothingAwareRowContainer(isNothing) {
                                     ListItem(
-                                        headlineContent = { Text(if (isNothing) artist.uppercase() else artist, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        headlineContent = {
+                                            Text(
+                                                if (isNothing) artist.uppercase() else artist,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         supportingContent = {
                                             Text(if (isNothing) "TRACKS // $count" else "Треков: $count")
                                         },
@@ -1251,27 +1386,92 @@ private fun DuplicatesView(
     isChecking: Boolean,
     isNothing: Boolean,
     markedForDelete: MutableMap<Long, Boolean>,
+    onPreviewTrack: (AudioTrack) -> Unit,
+    onRescan: () -> Unit,
     onDeleteMarked: () -> Unit
 ) {
+    val selectedTracks = groups
+        .flatMap { it.tracks }
+        .distinctBy { it.id }
+        .filter { markedForDelete[it.id] == true }
+    val selectedCount = selectedTracks.size
+    val selectedBytes = selectedTracks.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Button(
             onClick = onDeleteMarked,
+            enabled = selectedCount > 0,
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
             shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(Icons.Default.Delete, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Удалить отмеченные (${markedForDelete.count { it.value }})")
+            Text(
+                if (selectedCount > 0) {
+                    "Удалить ($selectedCount • ${formatFileSize(selectedBytes)})"
+                } else {
+                    "Удалить отмеченные (0)"
+                }
+            )
         }
+
+        if (groups.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        markedForDelete.clear()
+                        groups.forEach { group ->
+                            group.tracks.forEachIndexed { idx, track ->
+                                if (idx > 0) markedForDelete[track.id] = true
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+                ) {
+                    Text("Автовыбор", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { markedForDelete.clear() },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+                ) {
+                    Text("Снять всё", maxLines = 1)
+                }
+            }
+        }
+
         Spacer(Modifier.height(8.dp))
+
         if (isChecking) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
             Text("Ищу дубликаты в фоне...", style = MaterialTheme.typography.bodySmall)
         } else if (groups.isEmpty()) {
-            Text("Дубликаты не найдены.")
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Дубликаты не найдены.", fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = onRescan) {
+                    Icon(Icons.Default.Refresh, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Проверить ещё раз")
+                }
+            }
         } else {
+            Text(
+                text = "Найдено групп: ${groups.size}. Первая копия (лучшая) остаётся.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
             LazyColumn {
                 items(groups, key = { it.key }) { group ->
                     Card(
@@ -1281,15 +1481,18 @@ private fun DuplicatesView(
                     ) {
                         Column(Modifier.padding(12.dp)) {
                             Text(group.label, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = group.reason,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                             group.tracks.forEachIndexed { idx, track ->
-                                val checked = markedForDelete[track.id] ?: (idx > 0)
-                                LaunchedEffect(track.id) {
-                                    if (!markedForDelete.containsKey(track.id) && idx > 0) {
-                                        markedForDelete[track.id] = true
-                                    }
-                                }
+                                val checked = markedForDelete[track.id] == true
                                 Row(
-                                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 8.dp)
+                                        .clickable { onPreviewTrack(track) },
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Checkbox(
@@ -1297,8 +1500,28 @@ private fun DuplicatesView(
                                         onCheckedChange = { markedForDelete[track.id] = it }
                                     )
                                     Column(Modifier.weight(1f)) {
-                                        Text("${formatFileSize(track.sizeBytes)} • ${formatMimeBadge(track.mimeType)}")
-                                        Text(track.relativePath, style = MaterialTheme.typography.bodySmall)
+                                        val keepBadge = if (idx == 0) " ★ Лучший" else ""
+                                        Text(
+                                            text = "${formatMimeBadge(track.mimeType)} • ${formatFileSize(track.sizeBytes)} • ${formatTime(track.durationMs)}$keepBadge",
+                                            fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            text = track.fileName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = track.relativePath,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(onClick = { onPreviewTrack(track) }) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = "Прослушать")
                                     }
                                 }
                             }
@@ -1380,6 +1603,12 @@ private fun MiniPlayerBar(
     onPrev: () -> Unit,
     onNext: () -> Unit
 ) {
+    val currentOnExpand by rememberUpdatedState(onExpand)
+    val currentOnPrev by rememberUpdatedState(onPrev)
+    val currentOnNext by rememberUpdatedState(onNext)
+
+    var rawDragX by remember { mutableFloatStateOf(0f) }
+    val dragX by animateFloatAsState(targetValue = rawDragX, label = "miniDragX")
     var progress by remember(track.id) { mutableFloatStateOf(0f) }
 
     LaunchedEffect(track.id, isPlaying) {
@@ -1396,7 +1625,43 @@ private fun MiniPlayerBar(
         tonalElevation = if (isNothing) 0.dp else 6.dp,
         color = MaterialTheme.colorScheme.surface,
         border = if (isNothing) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null,
-        modifier = Modifier.clickable(onClick = onExpand)
+        modifier = Modifier
+            .clickable(onClick = onExpand)
+            .pointerInput(Unit) {
+                var totalX = 0f
+                var totalY = 0f
+                detectDragGestures(
+                    onDragStart = {
+                        totalX = 0f
+                        totalY = 0f
+                    },
+                    onDragEnd = {
+                        if (abs(totalY) > abs(totalX) && totalY < -50f) {
+                            currentOnExpand()
+                        } else if (abs(totalX) > abs(totalY)) {
+                            if (totalX < -80f) {
+                                currentOnNext()
+                            } else if (totalX > 80f) {
+                                currentOnPrev()
+                            }
+                        }
+                        rawDragX = 0f
+                    },
+                    onDragCancel = {
+                        rawDragX = 0f
+                    },
+                    onDrag = { change, dragAmount ->
+                        totalX += dragAmount.x
+                        totalY += dragAmount.y
+                        if (abs(totalX) > abs(totalY)) {
+                            change.consume()
+                            rawDragX = (totalX * 0.4f).coerceIn(-120f, 120f)
+                        } else if (totalY < 0f) {
+                            change.consume()
+                        }
+                    }
+                )
+            }
     ) {
         Column {
             LinearProgressIndicator(
@@ -1404,7 +1669,10 @@ private fun MiniPlayerBar(
                 modifier = Modifier.fillMaxWidth().height(2.dp)
             )
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { translationX = dragX }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TrackCoverThumb(track, isNothing)
