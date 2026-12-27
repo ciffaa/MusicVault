@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.local.musicvault.data.AudioScanner
+import com.local.musicvault.model.AppThemeMode
 import com.local.musicvault.model.AudioTrack
 import com.local.musicvault.model.DuplicateGroup
 import com.local.musicvault.player.PlayerController
@@ -24,6 +25,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var controller: PlayerController
     private var tracksState by mutableStateOf<List<AudioTrack>>(emptyList())
     private var duplicatesState by mutableStateOf<List<DuplicateGroup>>(emptyList())
+    private var themeState by mutableStateOf(AppThemeMode.DARK)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -42,11 +44,13 @@ class MainActivity : ComponentActivity() {
         controller = PlayerController(this)
 
         setContent {
-            MusicVaultTheme {
+            MusicVaultTheme(mode = themeState) {
                 PlayerScreen(
                     tracks = tracksState,
                     duplicates = duplicatesState,
                     controller = controller,
+                    themeMode = themeState,
+                    onThemeChange = { themeState = it },
                     onRescan = { requestPermissionAndScan() },
                     onDeleteSelected = { ids -> deleteTracks(ids) }
                 )
