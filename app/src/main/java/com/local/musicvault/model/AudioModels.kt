@@ -1,11 +1,11 @@
 package com.local.musicvault.model
 
-import android.graphics.Bitmap
 import android.net.Uri
 
 data class AudioTrack(
     val id: Long,
     val uri: Uri,
+    val albumId: Long,
     val title: String,
     val artist: String,
     val album: String,
@@ -14,10 +14,7 @@ data class AudioTrack(
     val sizeBytes: Long,
     val mimeType: String,
     val relativePath: String,
-    val sha256Prefix: String,
-    val duplicateGroupKey: String,
-    val embeddedLyrics: String?,
-    val coverBitmap: Bitmap?
+    val duplicateGroupKey: String
 )
 
 data class DuplicateGroup(
@@ -29,6 +26,13 @@ data class DuplicateGroup(
 enum class LibraryTab(val title: String) {
     LIBRARY("Структура"),
     DUPLICATES("Дубли")
+}
+
+enum class StructureMode(val title: String) {
+    ARTISTS("Авторы"),
+    ALBUMS("Альбомы"),
+    FOLDERS("Папки"),
+    ALL("Все треки")
 }
 
 enum class AppThemeMode(val title: String) {
