@@ -2,8 +2,12 @@ package com.local.musicvault
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import com.local.musicvault.data.AudioScanner
 import com.local.musicvault.model.AppThemeMode
 import com.local.musicvault.model.AudioTrack
@@ -19,18 +24,25 @@ import com.local.musicvault.model.DuplicateGroup
 import com.local.musicvault.player.PlayerController
 import com.local.musicvault.ui.MusicVaultTheme
 import com.local.musicvault.ui.PlayerScreen
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var controller: PlayerController
+    private val scanExecutor = Executors.newSingleThreadExecutor()
+
     private var tracksState by mutableStateOf<List<AudioTrack>>(emptyList())
     private var duplicatesState by mutableStateOf<List<DuplicateGroup>>(emptyList())
+    private var pickedFoldersState by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private var isScanningState by mutableStateOf(false)
     private var themeState by mutableStateOf(AppThemeMode.DARK)
+
+    private val prefs by lazy { getSharedPreferences("musicvault_prefs", MODE_PRIVATE) }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) rescan()
+    ) {
+        rescan()
     }
 
     private val deleteLauncher = registerForActivityResult(
@@ -39,18 +51,63 @@ class MainActivity : ComponentActivity() {
         rescan()
     }
 
+    private val openFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            persistUriPermission(uri)
+            val updated = loadSavedUriStrings(KEY_FOLDERS).toMutableSet()
+            updated.add(uri.toString())
+            saveUriStrings(KEY_FOLDERS, updated)
+            refreshPickedFoldersUi()
+            rescan()
+        }
+    }
+
+    private val openFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val updated = loadSavedUriStrings(KEY_FILES).toMutableSet()
+            uris.forEach { uri ->
+                persistUriPermission(uri)
+                updated.add(uri.toString())
+            }
+            saveUriStrings(KEY_FILES, updated)
+            rescan()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller = PlayerController(this)
+
+        val savedTheme = prefs.getString(KEY_THEME, AppThemeMode.DARK.name)
+        themeState = AppThemeMode.entries.firstOrNull { it.name == savedTheme } ?: AppThemeMode.DARK
+        refreshPickedFoldersUi()
 
         setContent {
             MusicVaultTheme(mode = themeState) {
                 PlayerScreen(
                     tracks = tracksState,
                     duplicates = duplicatesState,
+                    pickedFolders = pickedFoldersState,
+                    isScanning = isScanningState,
                     controller = controller,
                     themeMode = themeState,
-                    onThemeChange = { themeState = it },
+                    onThemeChange = { mode ->
+                        themeState = mode
+                        prefs.edit().putString(KEY_THEME, mode.name).apply()
+                    },
+                    onPickFolder = { openFolderLauncher.launch(null) },
+                    onPickFiles = { openFilesLauncher.launch(arrayOf("audio/*")) },
+                    onRemovePickedFolder = { uriStr ->
+                        val updated = loadSavedUriStrings(KEY_FOLDERS).toMutableSet()
+                        updated.remove(uriStr)
+                        saveUriStrings(KEY_FOLDERS, updated)
+                        refreshPickedFoldersUi()
+                        rescan()
+                    },
                     onRescan = { requestPermissionAndScan() },
                     onDeleteSelected = { ids -> deleteTracks(ids) }
                 )
@@ -60,41 +117,119 @@ class MainActivity : ComponentActivity() {
         requestPermissionAndScan()
     }
 
+    private fun persistUriPermission(uri: Uri) {
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }.onFailure {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+    }
+
+    private fun loadSavedUriStrings(key: String): Set<String> =
+        prefs.getStringSet(key, emptySet())?.toSet() ?: emptySet()
+
+    private fun saveUriStrings(key: String, values: Set<String>) {
+        prefs.edit().putStringSet(key, values.toSet()).apply()
+    }
+
+    private fun refreshPickedFoldersUi() {
+        pickedFoldersState = loadSavedUriStrings(KEY_FOLDERS).map { raw ->
+            raw to AudioScanner.extractFolderLabel(Uri.parse(raw))
+        }
+    }
+
     private fun requestPermissionAndScan() {
         val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_AUDIO
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        permissionLauncher.launch(perm)
-        rescan()
+
+        if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+            rescan()
+        } else {
+            permissionLauncher.launch(perm)
+        }
     }
 
     private fun rescan() {
-        val scanned = AudioScanner.scanTracks(this)
-        tracksState = scanned
-        duplicatesState = AudioScanner.findDuplicates(scanned)
+        if (isScanningState) return
+        isScanningState = true
+
+        val folderUris = loadSavedUriStrings(KEY_FOLDERS).map { Uri.parse(it) }.toSet()
+        val fileUris = loadSavedUriStrings(KEY_FILES).map { Uri.parse(it) }.toSet()
+
+        scanExecutor.execute {
+            val scanned = AudioScanner.scanAll(this, folderUris, fileUris)
+            val dups = AudioScanner.findDuplicates(scanned)
+            runOnUiThread {
+                tracksState = scanned
+                duplicatesState = dups
+                isScanningState = false
+            }
+        }
     }
 
     private fun deleteTracks(ids: Set<Long>) {
+        val selected = tracksState.filter { it.id in ids }
+        val mediaStoreUris = mutableListOf<Uri>()
+        val safUris = mutableListOf<Uri>()
+
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         }
-        val uris = ids.map { ContentUris.withAppendedId(collection, it) }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val pending = MediaStore.createDeleteRequest(contentResolver, uris)
-            deleteLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        selected.forEach { track ->
+            if (track.id >= 0L) {
+                mediaStoreUris += ContentUris.withAppendedId(collection, track.id)
+            } else {
+                safUris += track.uri
+            }
+        }
+
+        // Удаление файлов из подключённых папок (SAF)
+        if (safUris.isNotEmpty()) {
+            val savedFiles = loadSavedUriStrings(KEY_FILES).toMutableSet()
+            safUris.forEach { uri ->
+                runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                savedFiles.remove(uri.toString())
+            }
+            saveUriStrings(KEY_FILES, savedFiles)
+        }
+
+        // Удаление файлов из системной медиабазы
+        if (mediaStoreUris.isNotEmpty()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val pending = MediaStore.createDeleteRequest(contentResolver, mediaStoreUris)
+                deleteLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+            } else {
+                mediaStoreUris.forEach { runCatching { contentResolver.delete(it, null, null) } }
+                rescan()
+            }
         } else {
-            uris.forEach { runCatching { contentResolver.delete(it, null, null) } }
             rescan()
         }
     }
 
     override fun onDestroy() {
+        scanExecutor.shutdownNow()
         controller.release()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val KEY_FOLDERS = "picked_folders"
+        private const val KEY_FILES = "picked_files"
+        private const val KEY_THEME = "theme_mode"
     }
 }
