@@ -6,6 +6,7 @@ data class AudioTrack(
     val id: Long,
     val uri: Uri,
     val albumId: Long,
+    val fileName: String,
     val title: String,
     val artist: String,
     val album: String,
@@ -20,6 +21,7 @@ data class AudioTrack(
 data class DuplicateGroup(
     val key: String,
     val label: String,
+    val reason: String,
     val tracks: List<AudioTrack>
 )
 
