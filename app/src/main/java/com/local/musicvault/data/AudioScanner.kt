@@ -16,6 +16,7 @@ import com.local.musicvault.model.AudioTrack
 import com.local.musicvault.model.DuplicateGroup
 import java.nio.charset.Charset
 import java.security.MessageDigest
+import kotlin.math.abs
 
 object CoverArtLoader {
     private val cache = object : LruCache<String, Bitmap>(16 * 1024) {
@@ -102,6 +103,14 @@ object AudioScanner {
         "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "wma", "alac", "aiff", "m4b"
     )
 
+    private val noiseBracketRegex = Regex(
+        "\\((?:\\d+|copy|копия|official[^)]*|audio|video|lyric[^)]*|remaster[^)]*|explicit|clean|original[^)]*|hq|hd|mp3|flac)\\)|" +
+            "\\[(?:\\d+|copy|копия|official[^\\]]*|audio|video|flac|mp3|wav|ogg|320|128|hi-res|remaster[^\\]]*|explicit|clean)\\]",
+        RegexOption.IGNORE_CASE
+    )
+    private val leadingTrackNumRegex = Regex("^\\s*\\d{1,3}\\s*[.\\-_)]\\s+")
+    private val trailingCopyRegex = Regex("(?:\\s*[-_]?\\s*(?:copy|копия)\\s*\\d*|\\s*\\(\\d+\\)|\\s*_\\d+)$", RegexOption.IGNORE_CASE)
+
     fun scanAllFast(
         context: Context,
         folderUris: Set<Uri>,
@@ -111,7 +120,6 @@ object AudioScanner {
         val seenUris = mutableSetOf<String>()
         val seenNameAndSize = mutableSetOf<String>()
 
-        // 1. Мгновенное чтение из системной медиабазы Android (без открытия каждого файла)
         val mediaTracks = scanMediaStoreFast(context, seenNameAndSize)
         for (track in mediaTracks) {
             if (seenUris.add(track.uri.toString())) {
@@ -119,12 +127,10 @@ object AudioScanner {
             }
         }
 
-        // 2. Папки, добавленные пользователем вручную (только отсутствующие в MediaStore)
         for (folderUri in folderUris) {
             scanFolderTreeFast(context, folderUri, result, seenUris, seenNameAndSize)
         }
 
-        // 3. Отдельные файлы, добавленные вручную
         for (fileUri in fileUris) {
             if (seenUris.contains(fileUri.toString())) continue
             val name = queryDisplayName(context, fileUri)
@@ -138,7 +144,7 @@ object AudioScanner {
                 size = size
             )
             if (track != null && seenUris.add(track.uri.toString())) {
-                val sig = "${normalizeKey(name.substringBeforeLast('.'))}::$size"
+                val sig = "${normalizeBasic(name.substringBeforeLast('.'))}::$size"
                 if (seenNameAndSize.add(sig)) {
                     result += track
                 }
@@ -235,16 +241,17 @@ object AudioScanner {
                     val album = rawAlbum.takeIf { it.isNotBlank() && !it.equals("<unknown>", true) }
                         ?: "Без альбома"
                     val genre = rawGenre.ifBlank { "Без жанра" }
-                    val dupKey = "${normalizeKey(artist)}::${normalizeKey(title)}::${duration / 2000L}"
+                    val dupKey = "${normalizeBasic(artist)}::${normalizeTrackTitle(title)}"
 
                     if (fileName.isNotBlank()) {
-                        seenNameAndSize.add("${normalizeKey(fileName.substringBeforeLast('.'))}::$size")
+                        seenNameAndSize.add("${normalizeBasic(fileName.substringBeforeLast('.'))}::$size")
                     }
 
                     result += AudioTrack(
                         id = id,
                         uri = uri,
                         albumId = albumId,
+                        fileName = fileName.ifBlank { "$artist - $title" },
                         title = title,
                         artist = artist,
                         album = album,
@@ -329,7 +336,7 @@ object AudioScanner {
                             seenNameAndSize = seenNameAndSize
                         )
                     } else if (isAudioFile(mime, name)) {
-                        val sig = "${normalizeKey(name.substringBeforeLast('.'))}::$size"
+                        val sig = "${normalizeBasic(name.substringBeforeLast('.'))}::$size"
                         if (size > 0L && seenNameAndSize.contains(sig)) continue
 
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
@@ -366,13 +373,14 @@ object AudioScanner {
             fileName.substringBeforeLast('.').ifBlank { "Неизвестный трек" }
         }
         val album = folderPath.trim('/').substringAfterLast('/').ifBlank { "Без альбома" }
-        val dupKey = "${normalizeKey(artist)}::${normalizeKey(title)}::0"
+        val dupKey = "${normalizeBasic(artist)}::${normalizeTrackTitle(title)}"
         val stableId = -((uri.toString().hashCode().toLong() and 0x7FFFFFFFL) + 1L)
 
         return AudioTrack(
             id = stableId,
             uri = uri,
             albumId = -1L,
+            fileName = fileName,
             title = title,
             artist = artist,
             album = album,
@@ -395,23 +403,18 @@ object AudioScanner {
     }
 
     /**
-     * Быстрый поиск дублей:
-     * 1) по названию + автору + длительности (в памяти);
-     * 2) по SHA-256 первых 64КБ, но ТОЛЬКО для файлов с совпадающим размером.
+     * Многоуровневый поиск дублей:
+     * 1) Точные копии файлов (одинаковый размер + SHA-256 заголовка)
+     * 2) Совпадение по «Исполнитель + Название» (любой формат/размер)
+     * 3) Совпадение по очищенному имени файла (без (1), копия, расширения)
+     * 4) Совпадение по «Название + длительность (±5 сек)» при разных/пустых тегах автора
      */
     fun findDuplicatesFast(context: Context, tracks: List<AudioTrack>): List<DuplicateGroup> {
-        val byTag = tracks
-            .filter { normalizeKey(it.title).length >= 2 }
-            .groupBy { it.duplicateGroupKey }
-            .filterValues { it.size > 1 }
-            .map { (key, list) ->
-                DuplicateGroup(
-                    key = "tag:$key",
-                    label = "${list.first().artist} — ${list.first().title}",
-                    tracks = list.sortedByDescending { it.sizeBytes }
-                )
-            }
+        if (tracks.size < 2) return emptyList()
 
+        val rawGroups = mutableListOf<Pair<String, List<AudioTrack>>>()
+
+        // 1. Идентичные файлы по SHA-256 (проверяем только одинаковый размер)
         val sameSizeCandidates = tracks
             .filter { it.sizeBytes > 10_000L }
             .groupBy { it.sizeBytes }
@@ -419,28 +422,180 @@ object AudioScanner {
             .values
             .flatten()
 
-        val byHash = sameSizeCandidates
+        sameSizeCandidates
             .mapNotNull { track ->
                 val hash = computeHeaderHash(context, track.uri, track.sizeBytes)
                 if (hash.isNotBlank()) hash to track else null
             }
             .groupBy({ it.first }, { it.second })
             .filterValues { it.size > 1 }
-            .map { (hash, list) ->
-                DuplicateGroup(
-                    key = "hash:$hash",
-                    label = "Идентичный файл (${list.first().title})",
-                    tracks = list.sortedByDescending { it.sizeBytes }
-                )
+            .values
+            .forEach { list ->
+                rawGroups += "Точная копия файла" to list
             }
 
-        return (byHash + byTag).distinctBy { group ->
-            group.tracks.map { it.id }.sorted().joinToString(",")
+        // 2. Один и тот же исполнитель + название (например, MP3 + FLAC или копии из разных альбомов)
+        val unknownArtistKey = normalizeBasic("Разные исполнители")
+        tracks.groupBy { track ->
+            val (effArtist, effTitle) = resolveArtistAndTitleForDup(track)
+            val a = normalizeBasic(effArtist)
+            val t = normalizeTrackTitle(effTitle)
+            if (a.isNotBlank() && a != unknownArtistKey && t.length >= 2) "$a::$t" else ""
+        }
+            .filterKeys { it.isNotEmpty() }
+            .filterValues { it.size > 1 }
+            .values
+            .forEach { list ->
+                rawGroups += "Одинаковый трек (автор + название)" to list
+            }
+
+        // 3. Одинаковое очищенное имя файла (например, "Track.flac" и "Track (1).mp3")
+        tracks.groupBy { track ->
+            normalizeFileNameForDup(track.fileName)
+        }
+            .filterKeys { it.length >= 4 }
+            .filterValues { it.size > 1 }
+            .values
+            .forEach { list ->
+                rawGroups += "Совпадение по имени файла" to list
+            }
+
+        // 4. Одинаковое название + близкая длительность (±5 сек), даже если тег автора отличается или пуст
+        tracks.groupBy { track ->
+            val (_, effTitle) = resolveArtistAndTitleForDup(track)
+            normalizeTrackTitle(effTitle)
+        }
+            .filterKeys { it.length >= 4 }
+            .filterValues { it.size in 2..25 }
+            .values
+            .forEach { candidates ->
+                val withDur = candidates.filter { it.durationMs >= 20_000L }.sortedBy { it.durationMs }
+                if (withDur.size >= 2) {
+                    val cluster = mutableListOf(withDur.first())
+                    for (i in 1 until withDur.size) {
+                        val curr = withDur[i]
+                        if (abs(curr.durationMs - cluster.last().durationMs) <= 5000L) {
+                            cluster += curr
+                        } else {
+                            if (cluster.size > 1) {
+                                rawGroups += "Похожее название и длительность" to cluster.toList()
+                            }
+                            cluster.clear()
+                            cluster += curr
+                        }
+                    }
+                    if (cluster.size > 1) {
+                        rawGroups += "Похожее название и длительность" to cluster.toList()
+                    }
+                }
+            }
+
+        // Объединяем пересекающиеся группы, чтобы один трек не попадал в две карточки сразу
+        val trackById = tracks.associateBy { it.id }
+        val parent = HashMap<Long, Long>()
+        val groupReason = HashMap<Long, String>()
+
+        fun find(x: Long): Long {
+            var r = x
+            while (parent[r] != null && parent[r] != r) {
+                r = parent[r]!!
+            }
+            var curr = x
+            while (parent[curr] != null && parent[curr] != r) {
+                val next = parent[curr]!!
+                parent[curr] = r
+                curr = next
+            }
+            return r
+        }
+
+        fun union(a: Long, b: Long, reason: String) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) {
+                parent[rb] = ra
+                if (!groupReason.containsKey(ra)) {
+                    groupReason[ra] = groupReason[rb] ?: reason
+                }
+            } else if (!groupReason.containsKey(ra)) {
+                groupReason[ra] = reason
+            }
+        }
+
+        for ((reason, list) in rawGroups) {
+            val ids = list.map { it.id }.distinct()
+            if (ids.size < 2) continue
+            ids.forEach { id -> if (!parent.containsKey(id)) parent[id] = id }
+            val firstId = ids.first()
+            for (i in 1 until ids.size) {
+                union(firstId, ids[i], reason)
+            }
+        }
+
+        val merged = parent.keys
+            .groupBy { find(it) }
+            .filterValues { it.size > 1 }
+            .map { (root, ids) ->
+                val sortedTracks = ids
+                    .mapNotNull { trackById[it] }
+                    .sortedWith(
+                        compareByDescending<AudioTrack> { qualityScore(it) }
+                            .thenByDescending { it.sizeBytes }
+                            .thenBy { it.relativePath.length }
+                    )
+                val best = sortedTracks.first()
+                DuplicateGroup(
+                    key = "dup_${ids.sorted().joinToString("_")}",
+                    label = "${best.artist} — ${best.title}",
+                    reason = groupReason[root] ?: "Дубликат",
+                    tracks = sortedTracks
+                )
+            }
+            .sortedByDescending { group ->
+                group.tracks.drop(1).sumOf { it.sizeBytes }
+            }
+
+        return merged
+    }
+
+    private fun qualityScore(track: AudioTrack): Int {
+        val m = track.mimeType.lowercase()
+        val f = track.fileName.lowercase()
+        return when {
+            m.contains("flac") || f.endsWith(".flac") -> 4
+            m.contains("wav") || f.endsWith(".wav") || m.contains("alac") || m.contains("aiff") -> 3
+            m.contains("mp4") || m.contains("aac") || m.contains("opus") || f.endsWith(".m4a") || f.endsWith(".opus") -> 2
+            else -> 1
         }
     }
 
+    private fun resolveArtistAndTitleForDup(track: AudioTrack): Pair<String, String> {
+        val unknown = track.artist.equals("Разные исполнители", ignoreCase = true) || track.artist.isBlank()
+        if (!unknown) return track.artist to track.title
+        val parsedTitle = parseFileName(track.title)
+        if (parsedTitle.first.isNotBlank()) return parsedTitle
+        val parsedFile = parseFileName(track.fileName)
+        if (parsedFile.first.isNotBlank()) return parsedFile
+        return track.artist to track.title
+    }
+
+    private fun normalizeTrackTitle(raw: String): String {
+        var s = raw.lowercase().trim()
+        s = leadingTrackNumRegex.replace(s, "")
+        s = noiseBracketRegex.replace(s, " ")
+        s = trailingCopyRegex.replace(s, "")
+        return normalizeBasic(s)
+    }
+
+    private fun normalizeFileNameForDup(fileName: String): String {
+        var base = fileName.substringBeforeLast('.').lowercase().trim()
+        base = leadingTrackNumRegex.replace(base, "")
+        base = noiseBracketRegex.replace(base, " ")
+        base = trailingCopyRegex.replace(base, "")
+        return normalizeBasic(base)
+    }
+
     fun loadLyrics(context: Context, track: AudioTrack): String {
-        // 1. Встроенный текст через MediaMetadataRetriever
         val fromRetriever = runCatching {
             val r = MediaMetadataRetriever()
             try {
@@ -452,11 +607,9 @@ object AudioScanner {
         }.getOrNull()
         if (!fromRetriever.isNullOrBlank()) return fromRetriever.trim()
 
-        // 2. Прямое чтение ID3v2 USLT (MP3) или Vorbis LYRICS (FLAC/OGG) из заголовка файла
         val fromTags = extractLyricsFromHeader(context, track.uri)
         if (!fromTags.isNullOrBlank()) return fromTags.trim()
 
-        // 3. Файлы .lrc / .txt рядом (если URI поддерживает)
         val uriStr = track.uri.toString()
         val candidates = listOf(
             uriStr.replaceAfterLast('.', "lrc"),
@@ -526,7 +679,7 @@ object AudioScanner {
                 val dataStart = pos + 10
                 val dataEnd = dataStart + frameSize
                 val encoding = bytes[dataStart].toInt() and 0xFF
-                var idx = dataStart + 4 // пропуск encoding (1) + language (3)
+                var idx = dataStart + 4
                 val charset: Charset = when (encoding) {
                     1 -> Charsets.UTF_16
                     2 -> Charsets.UTF_16BE
@@ -619,9 +772,9 @@ object AudioScanner {
             .ifBlank { "Разные исполнители" }
     }
 
-    private fun normalizeKey(s: String): String =
+    private fun normalizeBasic(s: String): String =
         s.lowercase()
-            .replace(Regex("\\(.*?\\)|\\[.*?\\]"), "")
+            .replace('ё', 'е')
             .replace(Regex("[^\\p{L}\\p{N}]+"), "")
 
     private fun computeHeaderHash(context: Context, uri: Uri, size: Long): String {
