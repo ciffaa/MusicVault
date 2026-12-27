@@ -180,8 +180,7 @@ object AudioScanner {
             retriever.setDataSource(context, uri)
             val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
             val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
-            val lyrics = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LYRICS)
-                ?: retriever.extractMetadata(1000)
+            val lyrics = retriever.extractMetadata(1000)
             val pic = retriever.embeddedPicture?.let { bytes ->
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
             }
