@@ -5,11 +5,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -19,6 +21,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -38,13 +42,19 @@ import kotlinx.coroutines.delay
 fun PlayerScreen(
     tracks: List<AudioTrack>,
     duplicates: List<DuplicateGroup>,
+    pickedFolders: List<Pair<String, String>>,
+    isScanning: Boolean,
     controller: PlayerController,
     themeMode: AppThemeMode,
     onThemeChange: (AppThemeMode) -> Unit,
+    onPickFolder: () -> Unit,
+    onPickFiles: () -> Unit,
+    onRemovePickedFolder: (String) -> Unit,
     onRescan: () -> Unit,
     onDeleteSelected: (Set<Long>) -> Unit
 ) {
     val context = LocalContext.current
+    val isNothing = themeMode == AppThemeMode.NOTHING_OS
     var tab by remember { mutableStateOf(LibraryTab.LIBRARY) }
     var selectedArtist by remember { mutableStateOf<String?>(null) }
     var selectedAlbum by remember { mutableStateOf<String?>(null) }
@@ -57,6 +67,8 @@ fun PlayerScreen(
     var showSettings by remember { mutableStateOf(false) }
     var activeFolderFilter by remember { mutableStateOf<String?>(null) }
     val markedForDelete = remember { mutableStateMapOf<Long, Boolean>() }
+
+    val latestTracks by rememberUpdatedState(tracks)
 
     LaunchedEffect(showShuffleBadge) {
         if (showShuffleBadge) {
@@ -72,8 +84,8 @@ fun PlayerScreen(
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val idx = controller.player.currentMediaItemIndex
-                if (idx in tracks.indices) currentTrack = tracks[idx]
+                val uri = mediaItem?.localConfiguration?.uri ?: return
+                latestTracks.firstOrNull { it.uri == uri }?.let { currentTrack = it }
             }
         }
         controller.addListener(listener)
@@ -94,42 +106,69 @@ fun PlayerScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text("MusicVault (${visibleTracks.size})")
-                        if (!activeFolderFilter.isNullOrBlank()) {
-                            Text(
-                                text = "Папка: $activeFolderFilter",
-                                style = MaterialTheme.typography.labelSmall
+            Column {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isNothing) {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFD71921))
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Column {
+                                Text(
+                                    text = if (isNothing) {
+                                        "MUSICVAULT [${visibleTracks.size}]"
+                                    } else {
+                                        "MusicVault (${visibleTracks.size})"
+                                    }
+                                )
+                                if (!activeFolderFilter.isNullOrBlank()) {
+                                    Text(
+                                        text = if (isNothing) {
+                                            "DIR // $activeFolderFilter"
+                                        } else {
+                                            "Папка: $activeFolderFilter"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = {
+                            shuffleEnabled = controller.toggleShuffle()
+                            showShuffleBadge = true
+                            if (visibleTracks.isNotEmpty() && shuffleEnabled) {
+                                val shuffled = visibleTracks.shuffled()
+                                currentTrack = shuffled.first()
+                                controller.playQueue(shuffled, 0, true)
+                            }
+                        }) {
+                            Icon(
+                                Icons.Default.Shuffle,
+                                contentDescription = "Случайно",
+                                tint = if (shuffleEnabled) MaterialTheme.colorScheme.primary else LocalContentColor.current
                             )
                         }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        shuffleEnabled = controller.toggleShuffle()
-                        showShuffleBadge = true
-                        if (visibleTracks.isNotEmpty() && shuffleEnabled) {
-                            val shuffled = visibleTracks.shuffled()
-                            currentTrack = shuffled.first()
-                            controller.playQueue(shuffled, 0, true)
+                        IconButton(onClick = onRescan) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Обновить")
                         }
-                    }) {
-                        Icon(
-                            Icons.Default.Shuffle,
-                            contentDescription = "Случайно",
-                            tint = if (shuffleEnabled) MaterialTheme.colorScheme.primary else LocalContentColor.current
-                        )
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "Настройки")
+                        }
                     }
-                    IconButton(onClick = onRescan) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Обновить")
-                    }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Настройки")
-                    }
+                )
+                if (isScanning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-            )
+            }
         },
         bottomBar = {
             Column {
@@ -137,6 +176,7 @@ fun PlayerScreen(
                     MiniPlayerBar(
                         track = track,
                         isPlaying = isPlaying,
+                        isNothing = isNothing,
                         onToggle = { controller.togglePlayPause() },
                         onPrev = { controller.previous() },
                         onNext = { controller.next() },
@@ -146,7 +186,9 @@ fun PlayerScreen(
                         }
                     )
                 }
-                NavigationBar {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface
+                ) {
                     LibraryTab.entries.forEach { item ->
                         NavigationBarItem(
                             selected = tab == item,
@@ -155,7 +197,9 @@ fun PlayerScreen(
                                 selectedArtist = null
                                 selectedAlbum = null
                             },
-                            label = { Text(item.title) },
+                            label = {
+                                Text(if (isNothing) item.title.uppercase() else item.title)
+                            },
                             icon = {
                                 Icon(
                                     when (item) {
@@ -173,30 +217,42 @@ fun PlayerScreen(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                LibraryTab.LIBRARY -> StructureView(
-                    groupedByArtist = groupedByArtist,
-                    selectedArtist = selectedArtist,
-                    selectedAlbum = selectedAlbum,
-                    themeMode = themeMode,
-                    onSelectArtist = { selectedArtist = it; selectedAlbum = null },
-                    onSelectAlbum = { selectedAlbum = it },
-                    onBack = {
-                        if (selectedAlbum != null) selectedAlbum = null else selectedArtist = null
-                    },
-                    onPlayTracks = { list, idx ->
-                        currentTrack = list[idx]
-                        controller.playQueue(list, idx, shuffleEnabled)
+                LibraryTab.LIBRARY -> {
+                    if (visibleTracks.isEmpty() && !isScanning) {
+                        EmptyLibraryView(
+                            isNothing = isNothing,
+                            hasFolderFilter = !activeFolderFilter.isNullOrBlank(),
+                            onClearFilter = { activeFolderFilter = null },
+                            onPickFolder = onPickFolder,
+                            onPickFiles = onPickFiles,
+                            onRescan = onRescan
+                        )
+                    } else {
+                        StructureView(
+                            groupedByArtist = groupedByArtist,
+                            selectedArtist = selectedArtist,
+                            selectedAlbum = selectedAlbum,
+                            isNothing = isNothing,
+                            onSelectArtist = { selectedArtist = it; selectedAlbum = null },
+                            onSelectAlbum = { selectedAlbum = it },
+                            onBack = {
+                                if (selectedAlbum != null) selectedAlbum = null else selectedArtist = null
+                            },
+                            onPlayTracks = { list, idx ->
+                                currentTrack = list[idx]
+                                controller.playQueue(list, idx, shuffleEnabled)
+                            }
+                        )
                     }
-                )
+                }
 
                 LibraryTab.DUPLICATES -> DuplicatesView(
                     groups = duplicates,
+                    isNothing = isNothing,
                     markedForDelete = markedForDelete,
                     onDeleteMarked = {
                         val ids = markedForDelete.filterValues { it }.keys
-                        if (ids.isEmpty()) {
-                            showShuffleBadge = false
-                        } else {
+                        if (ids.isNotEmpty()) {
                             onDeleteSelected(ids)
                             markedForDelete.clear()
                         }
@@ -216,7 +272,11 @@ fun PlayerScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
                 ) {
                     Text(
-                        text = if (shuffleEnabled) "Случайно" else "По порядку",
+                        text = if (shuffleEnabled) {
+                            if (isNothing) "СЛУЧАЙНО ●" else "Случайно"
+                        } else {
+                            if (isNothing) "ПО ПОРЯДКУ" else "По порядку"
+                        },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         fontWeight = FontWeight.Medium
                     )
@@ -228,10 +288,14 @@ fun PlayerScreen(
     if (showSettings) {
         SettingsSheet(
             tracks = tracks,
+            pickedFolders = pickedFolders,
             controller = controller,
             themeMode = themeMode,
             activeFolderFilter = activeFolderFilter,
             onSelectFolder = { activeFolderFilter = it },
+            onPickFolder = onPickFolder,
+            onPickFiles = onPickFiles,
+            onRemovePickedFolder = onRemovePickedFolder,
             onThemeChange = onThemeChange,
             onDismiss = { showSettings = false }
         )
@@ -254,17 +318,97 @@ fun PlayerScreen(
     }
 }
 
+@Composable
+private fun EmptyLibraryView(
+    isNothing: Boolean,
+    hasFolderFilter: Boolean,
+    onClearFilter: () -> Unit,
+    onPickFolder: () -> Unit,
+    onPickFiles: () -> Unit,
+    onRescan: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = Icons.Default.CreateNewFolder,
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
+            tint = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = if (hasFolderFilter) {
+                "В выбранной папке треков нет"
+            } else if (isNothing) {
+                "БИБЛИОТЕКА ПУСТА"
+            } else {
+                "Музыка пока не найдена"
+            },
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Укажи папку с музыкой на телефоне или выбери аудиофайлы вручную.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(20.dp))
+
+        if (hasFolderFilter) {
+            Button(onClick = onClearFilter, modifier = Modifier.fillMaxWidth()) {
+                Text("Сбросить фильтр папки")
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Button(
+            onClick = onPickFolder,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+        ) {
+            Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(if (isNothing) "ДОБАВИТЬ ПАПКУ С МУЗЫКОЙ" else "Добавить папку с музыкой")
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onPickFiles,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+        ) {
+            Icon(Icons.Default.AudioFile, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(if (isNothing) "ДОБАВИТЬ ФАЙЛЫ" else "Добавить файлы вручную")
+        }
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onRescan) {
+            Text("Просканировать телефон ещё раз")
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
     tracks: List<AudioTrack>,
+    pickedFolders: List<Pair<String, String>>,
     controller: PlayerController,
     themeMode: AppThemeMode,
     activeFolderFilter: String?,
     onSelectFolder: (String?) -> Unit,
+    onPickFolder: () -> Unit,
+    onPickFiles: () -> Unit,
+    onRemovePickedFolder: (String) -> Unit,
     onThemeChange: (AppThemeMode) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isNothing = themeMode == AppThemeMode.NOTHING_OS
     var section by remember { mutableStateOf(0) } // 0: Темы, 1: Папки, 2: Эквалайзер
     var folderQuery by remember { mutableStateOf("") }
     val folders = remember(tracks, folderQuery) {
@@ -283,7 +427,11 @@ private fun SettingsSheet(
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            Text("Настройки", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                text = if (isNothing) "НАСТРОЙКИ // CONFIG" else "Настройки",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
             Spacer(Modifier.height(10.dp))
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -314,17 +462,68 @@ private fun SettingsSheet(
                 }
 
                 1 -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onPickFolder()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+                        ) {
+                            Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Папка")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onPickFiles()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp)
+                        ) {
+                            Icon(Icons.Default.AudioFile, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Файлы")
+                        }
+                    }
+
+                    if (pickedFolders.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "Подключённые папки",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        pickedFolders.forEach { (uriStr, label) ->
+                            ListItem(
+                                headlineContent = { Text(label) },
+                                leadingContent = { Icon(Icons.Default.FolderCopy, contentDescription = null) },
+                                trailingContent = {
+                                    IconButton(onClick = { onRemovePickedFolder(uriStr) }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Убрать")
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = folderQuery,
                         onValueChange = { folderQuery = it },
-                        label = { Text("Поиск папки") },
+                        label = { Text("Фильтр по найденным папкам") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(8.dp))
                     if (activeFolderFilter != null) {
                         TextButton(onClick = { onSelectFolder(null) }) {
-                            Text("Сбросить фильтр (${activeFolderFilter})")
+                            Text("Сбросить фильтр ($activeFolderFilter)")
                         }
                     }
                     folders.take(40).forEach { folder ->
@@ -349,21 +548,18 @@ private fun SettingsSheet(
                         Text("Эквалайзер станет доступен после запуска воспроизведения трека.")
                     } else {
                         eqBands.forEachIndexed { i, band ->
-                            var value by remember(band.index, band.levelMb) {
-                                mutableFloatStateOf(band.levelMb.toFloat())
-                            }
-                            Text("${band.centerFreqHz} Гц: ${(value / 100f).toInt()} dB")
+                            Text("${band.centerFreqHz} Гц: ${band.levelMb / 100} dB")
                             Slider(
-                                value = value,
-                                onValueChange = {
-                                    value = it
-                                    controller.setBandLevel(band.index, it.toInt().toShort())
+                                value = band.levelMb.toFloat(),
+                                onValueChange = { newVal ->
+                                    val level = newVal.toInt().toShort()
+                                    controller.setBandLevel(band.index, level)
+                                    eqBands = eqBands.toMutableList().also { list ->
+                                        list[i] = band.copy(levelMb = level)
+                                    }
                                 },
                                 valueRange = band.minMb.toFloat()..band.maxMb.toFloat()
                             )
-                            eqBands = eqBands.toMutableList().also { list ->
-                                list[i] = band.copy(levelMb = value.toInt().toShort())
-                            }
                         }
                     }
                 }
@@ -378,7 +574,7 @@ private fun StructureView(
     groupedByArtist: Map<String, List<AudioTrack>>,
     selectedArtist: String?,
     selectedAlbum: String?,
-    themeMode: AppThemeMode,
+    isNothing: Boolean,
     onSelectArtist: (String) -> Unit,
     onSelectAlbum: (String) -> Unit,
     onBack: () -> Unit,
@@ -402,45 +598,56 @@ private fun StructureView(
 
         when {
             selectedArtist == null -> {
-                LazyColumn {
+                LazyColumn(contentPadding = PaddingValues(horizontal = if (isNothing) 10.dp else 0.dp, vertical = 6.dp)) {
                     items(groupedByArtist.keys.toList()) { artist ->
                         val count = groupedByArtist[artist]?.size ?: 0
-                        ListItem(
-                            headlineContent = { Text(artist) },
-                            supportingContent = { Text("Треков: $count") },
-                            leadingContent = {
-                                Icon(
-                                    if (themeMode == AppThemeMode.NOTHING_OS) Icons.Default.GridView else Icons.Default.Folder,
-                                    contentDescription = null
-                                )
-                            },
-                            modifier = Modifier.clickable { onSelectArtist(artist) }
-                        )
+                        NothingAwareRowContainer(isNothing = isNothing) {
+                            ListItem(
+                                headlineContent = { Text(if (isNothing) artist.uppercase() else artist) },
+                                supportingContent = {
+                                    Text(if (isNothing) "TRACKS // $count" else "Треков: $count")
+                                },
+                                leadingContent = {
+                                    Icon(
+                                        if (isNothing) Icons.Default.GridView else Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = if (isNothing) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                                    )
+                                },
+                                modifier = Modifier.clickable { onSelectArtist(artist) }
+                            )
+                        }
                     }
                 }
             }
 
             selectedAlbum == null -> {
                 val albums = groupedByArtist[selectedArtist].orEmpty().groupBy { it.album }.toSortedMap()
-                LazyColumn {
+                LazyColumn(contentPadding = PaddingValues(horizontal = if (isNothing) 10.dp else 0.dp, vertical = 6.dp)) {
                     items(albums.keys.toList()) { album ->
                         val count = albums[album]?.size ?: 0
-                        ListItem(
-                            headlineContent = { Text(album) },
-                            supportingContent = { Text("Треков: $count") },
-                            leadingContent = { Icon(Icons.Default.Album, contentDescription = null) },
-                            modifier = Modifier.clickable { onSelectAlbum(album) }
-                        )
+                        NothingAwareRowContainer(isNothing = isNothing) {
+                            ListItem(
+                                headlineContent = { Text(if (isNothing) album.uppercase() else album) },
+                                supportingContent = {
+                                    Text(if (isNothing) "TRACKS // $count" else "Треков: $count")
+                                },
+                                leadingContent = { Icon(Icons.Default.Album, contentDescription = null) },
+                                modifier = Modifier.clickable { onSelectAlbum(album) }
+                            )
+                        }
                     }
                 }
             }
 
             else -> {
                 val list = groupedByArtist[selectedArtist].orEmpty().filter { it.album == selectedAlbum }
-                LazyColumn {
+                LazyColumn(contentPadding = PaddingValues(horizontal = if (isNothing) 10.dp else 0.dp, vertical = 6.dp)) {
                     items(list.size) { idx ->
                         val track = list[idx]
-                        TrackRow(track) { onPlayTracks(list, idx) }
+                        NothingAwareRowContainer(isNothing = isNothing) {
+                            TrackRow(track, isNothing) { onPlayTracks(list, idx) }
+                        }
                     }
                 }
             }
@@ -449,8 +656,30 @@ private fun StructureView(
 }
 
 @Composable
+private fun NothingAwareRowContainer(
+    isNothing: Boolean,
+    content: @Composable () -> Unit
+) {
+    if (isNothing) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            content()
+        }
+    } else {
+        content()
+    }
+}
+
+@Composable
 private fun DuplicatesView(
     groups: List<DuplicateGroup>,
+    isNothing: Boolean,
     markedForDelete: MutableMap<Long, Boolean>,
     onDeleteMarked: () -> Unit
 ) {
@@ -458,6 +687,7 @@ private fun DuplicatesView(
         Button(
             onClick = onDeleteMarked,
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            shape = RoundedCornerShape(if (isNothing) 8.dp else 20.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(Icons.Default.Delete, contentDescription = null)
@@ -470,7 +700,11 @@ private fun DuplicatesView(
         } else {
             LazyColumn {
                 items(groups, key = { it.key }) { group ->
-                    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        shape = RoundedCornerShape(if (isNothing) 10.dp else 14.dp),
+                        border = if (isNothing) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
+                    ) {
                         Column(Modifier.padding(12.dp)) {
                             Text(group.label, fontWeight = FontWeight.Bold)
                             group.tracks.forEachIndexed { idx, track ->
@@ -503,7 +737,7 @@ private fun DuplicatesView(
 }
 
 @Composable
-private fun TrackRow(track: AudioTrack, onClick: () -> Unit) {
+private fun TrackRow(track: AudioTrack, isNothing: Boolean, onClick: () -> Unit) {
     ListItem(
         headlineContent = { Text(track.title) },
         supportingContent = { Text("${track.artist} • ${track.album} • ${track.genre}") },
@@ -513,7 +747,9 @@ private fun TrackRow(track: AudioTrack, onClick: () -> Unit) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(if (isNothing) 6.dp else 8.dp))
                 )
             } else {
                 Icon(Icons.Default.MusicNote, contentDescription = null)
@@ -527,16 +763,30 @@ private fun TrackRow(track: AudioTrack, onClick: () -> Unit) {
 private fun MiniPlayerBar(
     track: AudioTrack,
     isPlaying: Boolean,
+    isNothing: Boolean,
     onToggle: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onOpenLyrics: () -> Unit
 ) {
-    Surface(tonalElevation = 6.dp) {
+    Surface(
+        tonalElevation = if (isNothing) 0.dp else 6.dp,
+        color = MaterialTheme.colorScheme.surface,
+        border = if (isNothing) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (isNothing && isPlaying) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFD71921))
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(track.title, fontWeight = FontWeight.Bold, maxLines = 1)
                 Text(track.artist, style = MaterialTheme.typography.bodySmall, maxLines = 1)
@@ -550,7 +800,8 @@ private fun MiniPlayerBar(
             IconButton(onClick = onToggle) {
                 Icon(
                     if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = "Пауза"
+                    contentDescription = "Пауза",
+                    tint = if (isNothing) MaterialTheme.colorScheme.primary else LocalContentColor.current
                 )
             }
             IconButton(onClick = onNext) {
