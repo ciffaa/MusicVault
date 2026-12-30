@@ -97,7 +97,30 @@ fun PlayerScreen(
 
     val latestTracks by rememberUpdatedState(tracks)
 
-    // Автоматически отмечаем все лишние копии (кроме лучшей первой в каждой группе)
+    fun syncTrackFromMediaItem(mediaItem: MediaItem?) {
+        if (mediaItem == null) return
+        val id = mediaItem.mediaId.toLongOrNull()
+        if (id != null) {
+            latestTracks.firstOrNull { it.id == id }?.let {
+                currentTrack = it
+                return
+            }
+        }
+        val uri = mediaItem.localConfiguration?.uri ?: return
+        latestTracks.firstOrNull { it.uri == uri }?.let { currentTrack = it }
+    }
+
+    fun syncStateFromController() {
+        isPlaying = controller.isPlaying()
+        shuffleEnabled = controller.isShuffleEnabled()
+        repeatMode = controller.repeatMode()
+        syncTrackFromMediaItem(controller.currentMediaItem())
+    }
+
+    LaunchedEffect(tracks) {
+        syncStateFromController()
+    }
+
     LaunchedEffect(duplicates) {
         markedForDelete.clear()
         duplicates.forEach { group ->
@@ -128,23 +151,30 @@ fun PlayerScreen(
     }
 
     DisposableEffect(controller) {
+        val onConnected = { syncStateFromController() }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
 
+            override fun onShuffleModeEnabledChanged(enabled: Boolean) {
+                shuffleEnabled = enabled
+            }
+
+            override fun onRepeatModeChanged(mode: Int) {
+                repeatMode = mode
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                val id = mediaItem?.mediaId?.toLongOrNull()
-                if (id != null) {
-                    latestTracks.firstOrNull { it.id == id }?.let { currentTrack = it }
-                    return
-                }
-                val uri = mediaItem?.localConfiguration?.uri ?: return
-                latestTracks.firstOrNull { it.uri == uri }?.let { currentTrack = it }
+                syncTrackFromMediaItem(mediaItem)
             }
         }
+        controller.addOnConnectedListener(onConnected)
         controller.addListener(listener)
-        onDispose { controller.player.removeListener(listener) }
+        onDispose {
+            controller.removeListener(listener)
+            controller.removeOnConnectedListener(onConnected)
+        }
     }
 
     val visibleTracks = remember(tracks, activeFolderFilter, searchQuery) {
@@ -381,7 +411,6 @@ fun PlayerScreen(
             }
         }
 
-        // Полноэкранный плеер со свайпом вниз (свернуть) и свайпами влево/вправо (переключить трек)
         AnimatedVisibility(
             visible = showFullPlayer && currentTrack != null,
             enter = slideInVertically(initialOffsetY = { it }),
@@ -554,7 +583,6 @@ private fun FullPlayerOverlay(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Шапка плеера
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -589,7 +617,6 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.height(16.dp))
 
-            // Крупная обложка: свайп влево/вправо переключает трек, свайп вниз сворачивает плеер
             Surface(
                 modifier = Modifier
                     .fillMaxWidth(0.86f)
@@ -598,7 +625,7 @@ private fun FullPlayerOverlay(
                     .pointerInput(Unit) {
                         var totalX = 0f
                         var totalY = 0f
-                        var lockedAxis = 0 // 0: не определена, 1: горизонталь, 2: вертикаль
+                        var lockedAxis = 0
                         detectDragGestures(
                             onDragStart = {
                                 totalX = 0f
@@ -675,7 +702,6 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.height(24.dp))
 
-            // Название, автор, альбом и формат
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.Start
@@ -705,7 +731,6 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.height(16.dp))
 
-            // Полоса перемотки
             val maxDuration = durationMs.coerceAtLeast(1L).toFloat()
             val sliderValue = (if (isDraggingSlider) dragPosMs else positionMs.toFloat()).coerceIn(0f, maxDuration)
 
@@ -742,7 +767,6 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.height(16.dp))
 
-            // Главные кнопки управления
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -805,7 +829,6 @@ private fun FullPlayerOverlay(
 
             Spacer(Modifier.weight(1f))
 
-            // Нижние быстрые кнопки
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly
