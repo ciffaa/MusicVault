@@ -1,126 +1,179 @@
 package com.local.musicvault.player
 
+import android.content.ComponentName
 import android.content.Context
-import android.media.audiofx.Equalizer
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.local.musicvault.model.AudioTrack
 
 class PlayerController(context: Context) {
-    val player: ExoPlayer = ExoPlayer.Builder(context).build()
-    private var equalizer: Equalizer? = null
+
+    private val appContext = context.applicationContext
+    private val controllerFuture: ListenableFuture<MediaController>
+    private var mediaController: MediaController? = null
+
+    private val listeners = mutableSetOf<Player.Listener>()
+    private val onConnectedCallbacks = mutableSetOf<() -> Unit>()
+    private var pendingQueue: Triple<List<AudioTrack>, Int, Boolean>? = null
 
     init {
-        player.addListener(object : Player.Listener {
-            override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                setupEqualizer(audioSessionId)
-            }
-        })
-        if (player.audioSessionId != 0) {
-            setupEqualizer(player.audioSessionId)
-        }
+        val sessionToken = SessionToken(
+            appContext,
+            ComponentName(appContext, PlaybackService::class.java)
+        )
+        controllerFuture = MediaController.Builder(appContext, sessionToken).buildAsync()
+        controllerFuture.addListener(
+            {
+                runCatching {
+                    val controller = controllerFuture.get()
+                    mediaController = controller
+                    listeners.forEach { controller.addListener(it) }
+                    pendingQueue?.let { (tracks, startIndex, shuffle) ->
+                        playQueueInternal(controller, tracks, startIndex, shuffle)
+                        pendingQueue = null
+                    }
+                    onConnectedCallbacks.toList().forEach { it() }
+                }
+            },
+            ContextCompat.getMainExecutor(appContext)
+        )
     }
 
-    private fun setupEqualizer(sessionId: Int) {
-        runCatching {
-            equalizer?.release()
-            equalizer = Equalizer(0, sessionId).apply { enabled = true }
-        }
-    }
-
-    fun getEqualizerBands(): List<EqBand> {
-        val eq = equalizer ?: return emptyList()
-        return runCatching {
-            val count = eq.numberOfBands.toInt()
-            val range = eq.bandLevelRange
-            (0 until count).map { idx ->
-                EqBand(
-                    index = idx.toShort(),
-                    centerFreqHz = eq.getCenterFreq(idx.toShort()) / 1000,
-                    levelMb = eq.getBandLevel(idx.toShort()),
-                    minMb = range[0],
-                    maxMb = range[1]
-                )
-            }
-        }.getOrDefault(emptyList())
-    }
+    fun getEqualizerBands(): List<EqBand> = EqualizerManager.getBands()
 
     fun setBandLevel(band: Short, levelMb: Short) {
-        runCatching {
-            equalizer?.enabled = true
-            equalizer?.setBandLevel(band, levelMb)
-        }
+        EqualizerManager.setBandLevel(band, levelMb)
     }
 
     fun playQueue(tracks: List<AudioTrack>, startIndex: Int, shuffle: Boolean) {
+        val controller = mediaController
+        if (controller == null) {
+            pendingQueue = Triple(tracks, startIndex, shuffle)
+            return
+        }
+        playQueueInternal(controller, tracks, startIndex, shuffle)
+    }
+
+    private fun playQueueInternal(
+        controller: MediaController,
+        tracks: List<AudioTrack>,
+        startIndex: Int,
+        shuffle: Boolean
+    ) {
         val items = tracks.map { track ->
+            val metadata = MediaMetadata.Builder()
+                .setTitle(track.title)
+                .setArtist(track.artist)
+                .setAlbumTitle(track.album)
+                .build()
             MediaItem.Builder()
                 .setUri(track.uri)
                 .setMediaId(track.id.toString())
+                .setMediaMetadata(metadata)
                 .build()
         }
-        player.shuffleModeEnabled = shuffle
-        player.setMediaItems(items, startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), 0L)
-        player.prepare()
-        player.play()
+        controller.shuffleModeEnabled = shuffle
+        controller.setMediaItems(items, startIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0)), 0L)
+        controller.prepare()
+        controller.play()
     }
 
     fun togglePlayPause() {
-        if (player.isPlaying) player.pause() else player.play()
+        val controller = mediaController ?: return
+        if (controller.isPlaying) controller.pause() else controller.play()
     }
 
     fun seekTo(positionMs: Long) {
-        player.seekTo(positionMs.coerceAtLeast(0L))
+        mediaController?.seekTo(positionMs.coerceAtLeast(0L))
     }
 
-    fun currentPositionMs(): Long = player.currentPosition.coerceAtLeast(0L)
+    fun currentPositionMs(): Long = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
 
     fun durationMs(): Long {
-        val d = player.duration
+        val d = mediaController?.duration ?: 0L
         return if (d > 0L) d else 0L
     }
 
+    fun currentMediaItem(): MediaItem? = mediaController?.currentMediaItem
+
+    fun isPlaying(): Boolean = mediaController?.isPlaying == true
+
+    fun isShuffleEnabled(): Boolean = mediaController?.shuffleModeEnabled == true
+
+    fun repeatMode(): Int = mediaController?.repeatMode ?: Player.REPEAT_MODE_OFF
+
     fun toggleShuffle(): Boolean {
-        val next = !player.shuffleModeEnabled
-        player.shuffleModeEnabled = next
+        val controller = mediaController ?: return false
+        val next = !controller.shuffleModeEnabled
+        controller.shuffleModeEnabled = next
         return next
     }
 
     fun cycleRepeatMode(): Int {
-        val next = when (player.repeatMode) {
+        val controller = mediaController ?: return Player.REPEAT_MODE_OFF
+        val next = when (controller.repeatMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
         }
-        player.repeatMode = next
+        controller.repeatMode = next
         return next
     }
 
     fun next() {
-        if (player.hasNextMediaItem()) {
-            player.seekToNextMediaItem()
-        } else if (player.mediaItemCount > 0) {
-            player.seekTo(0, 0L)
+        val controller = mediaController ?: return
+        if (controller.hasNextMediaItem()) {
+            controller.seekToNextMediaItem()
+        } else if (controller.mediaItemCount > 0) {
+            controller.seekTo(0, 0L)
         }
     }
 
     fun previous() {
-        if (player.currentPosition > 3500L) {
-            player.seekTo(0L)
-        } else if (player.hasPreviousMediaItem()) {
-            player.seekToPreviousMediaItem()
+        val controller = mediaController ?: return
+        if (controller.currentPosition > 3500L) {
+            controller.seekTo(0L)
+        } else if (controller.hasPreviousMediaItem()) {
+            controller.seekToPreviousMediaItem()
         }
     }
 
-    fun release() {
-        runCatching { equalizer?.release() }
-        equalizer = null
-        player.release()
+    fun addListener(listener: Player.Listener) {
+        if (listeners.add(listener)) {
+            mediaController?.addListener(listener)
+        }
     }
 
-    fun addListener(listener: Player.Listener) {
-        player.addListener(listener)
+    fun removeListener(listener: Player.Listener) {
+        listeners.remove(listener)
+        mediaController?.removeListener(listener)
+    }
+
+    fun addOnConnectedListener(callback: () -> Unit) {
+        onConnectedCallbacks += callback
+        if (mediaController != null) {
+            callback()
+        }
+    }
+
+    fun removeOnConnectedListener(callback: () -> Unit) {
+        onConnectedCallbacks.remove(callback)
+    }
+
+    fun release() {
+        val controller = mediaController
+        if (controller != null) {
+            listeners.forEach { controller.removeListener(it) }
+        }
+        listeners.clear()
+        onConnectedCallbacks.clear()
+        mediaController = null
+        MediaController.releaseFuture(controllerFuture)
     }
 
     data class EqBand(
