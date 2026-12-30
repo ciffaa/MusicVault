@@ -44,10 +44,19 @@ class MainActivity : ComponentActivity() {
 
     private val prefs by lazy { getSharedPreferences("musicvault_prefs", MODE_PRIVATE) }
 
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        rescan()
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[audioPerm] == true ||
+            ContextCompat.checkSelfPermission(this, audioPerm) == PackageManager.PERMISSION_GRANTED
+        ) {
+            rescan()
+        }
     }
 
     private val deleteLauncher = registerForActivityResult(
@@ -120,13 +129,13 @@ class MainActivity : ComponentActivity() {
                         refreshPickedFoldersUi()
                         rescan()
                     },
-                    onRescan = { requestPermissionAndScan() },
+                    onRescan = { requestPermissionsAndScan() },
                     onDeleteSelected = { ids -> deleteTracks(ids) }
                 )
             }
         }
 
-        requestPermissionAndScan()
+        requestPermissionsAndScan()
     }
 
     private fun syncPersistedFolders() {
@@ -170,17 +179,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestPermissionAndScan() {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun requestPermissionsAndScan() {
+        val audioPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_AUDIO
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
 
-        if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+        val toRequest = mutableListOf<String>()
+        val hasAudio = ContextCompat.checkSelfPermission(this, audioPerm) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudio) {
+            toRequest += audioPerm
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotif = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasNotif) {
+                toRequest += Manifest.permission.POST_NOTIFICATIONS
+            }
+        }
+
+        if (hasAudio) {
             rescan()
-        } else {
-            permissionLauncher.launch(perm)
+        }
+        if (toRequest.isNotEmpty()) {
+            permissionsLauncher.launch(toRequest.toTypedArray())
         }
     }
 
@@ -196,7 +221,6 @@ class MainActivity : ComponentActivity() {
 
         scanExecutor.execute {
             try {
-                // Этап 1: быстрый список треков (сразу отдаём в UI)
                 val scanned = AudioScanner.scanAllFast(this, folderUris, fileUris)
                 runOnUiThread {
                     tracksState = scanned
@@ -204,7 +228,6 @@ class MainActivity : ComponentActivity() {
                     isCheckingDuplicatesState = true
                 }
 
-                // Этап 2: поиск дублей в фоне, не тормозя интерфейс и воспроизведение
                 val dups = AudioScanner.findDuplicatesFast(this, scanned)
                 runOnUiThread {
                     duplicatesState = dups
